@@ -228,8 +228,8 @@ def normalize_html_for_comparison(html_text):
 
 AD_DOMAINS = [
     'doubleclick', 'googlesyndication', 'adtng', 'crme7srv', 'digitalclickstime',
-    '69games', 'exo-right', 'yandex', 'google-analytics', 'trafficjunky',
-    'magsrv', 'ad-score', 'exoclick', 'juicyads', 'erome'
+    'exo-right', 'yandex', 'google-analytics',
+    'magsrv', 'ad-score'
 ]
 
 def normalize_url(raw_url):
@@ -1353,150 +1353,593 @@ class SugarCubeHandler:
                                 if c:
                                     dynamic_assets.add(c)
 
-        # 4. Expand bounded random(a, b) path concatenations (e.g. "path/" + random(1,12) + ".mp4")
-        for m in re.finditer(r'[\'"]([^\'"\r\n]+/)[\'"]\s*\+\s*(?:random|randomInteger)\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*\+\s*[\'"](\.[a-z0-9]{2,5})[\'"]', combined, re.I):
-            pfx, lo, hi, ext = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4)
-            if 0 <= hi - lo <= 200:
-                for idx in range(lo, hi + 1):
-                    c = clean_relative_path(f"{pfx}{idx}{ext}")
-                    if c:
-                        dynamic_assets.add(c)
+        # 4. Scoped dynamic concatenation, loop, array, helper-prefix, and template-literal expansion
+        ext_pattern = '|'.join(sorted(PURE_MEDIA_EXTENSIONS, key=len, reverse=True))
+        std_media_prefixes = (
+            'images/', 'img/', 'videos/', 'video/', 'sounds/', 'sound/', 'audio/',
+            'media/', 'assets/', 'ressources/', 'resource/', 'resources/', 'res/',
+            'pictures/', 'pics/', 'characters/', 'scenes/', 'cg/'
+        )
 
-        # 5. Expand bounded integer or string variable suffix concatenations (e.g. "avatar/item " + $Var + ".png")
-        var_concats = re.findall(r'[\'"]([^\'"\r\n]+/)([^\'"\r\n]*?)[\'"]\s*\+\s*(\$[A-Za-z0-9_.]+)\s*\+\s*[\'"](\.[a-z0-9]{2,5})[\'"]', combined, re.I)
-        if var_concats:
-            var_val_cache = {}
-            for dir_pfx, name_pfx, var_expr, ext in var_concats:
-                if ext.lstrip('.').lower() not in PURE_MEDIA_EXTENSIONS:
+        # Build clean lexical scopes (each passage + each script block + imported JS)
+        scopes = []
+        for pm in re.finditer(r'<tw-passagedata[^>]*>(.*?)</tw-passagedata>', html_content, re.DOTALL | re.I):
+            scopes.append(html.unescape(pm.group(1)))
+        for sm in re.finditer(r'<script[^>]*>(.*?)</script>', html_content, re.DOTALL | re.I):
+            s_body = sm.group(1)
+            # Exclude huge Twine passage container or SugarCube core engine bundle
+            if len(s_body) > 1000 and '<tw-passagedata' not in s_body and 'SugarCube (v' not in s_body[:1500]:
+                scopes.append(html.unescape(s_body))
+        if extra_text:
+            scopes.append(extra_text)
+        if not scopes:
+            scopes = [combined]
+
+        # Collect global setup/object properties and helper root wrappers (e.g. `imgPath(rel) { var base = "img/" + rel; }`)
+        global_prop_vals = {}
+        for mv in re.finditer(r'\b([A-Za-z_]\w*)\s*:\s*[\'"]([A-Za-z0-9_./-]{1,60})[\'"]', combined):
+            p_name, p_val = mv.group(1), mv.group(2).strip()
+            if p_name in ('cat', 'icon', 'title', 'desc', 'caption', 'note', 'text', 't', 'c', 'h', 's', 'l', 'old', 'new', 'err', 'prompt', 'name'):
+                continue
+            vals_list = global_prop_vals.setdefault(p_name, [])
+            if p_val not in vals_list and len(vals_list) < 150:
+                vals_list.append(p_val)
+
+        helper_roots = set()
+        for mh in re.finditer(r'(?:var|let|const)\s+\w+\s*=\s*[\'"]([a-zA-Z0-9_-]+/)[\'"]\s*\+\s*\w+', combined):
+            hr = mh.group(1).lstrip('/')
+            if hr.lower().startswith(std_media_prefixes):
+                helper_roots.add(hr)
+
+        # Single O(N) pass collecting $storyVar string values and State.variables.<var> array assignments
+        global_story_vars = {}
+        def _add_global_sv(sv_name, val):
+            if not sv_name:
+                return
+            lst = global_story_vars.setdefault(sv_name, [])
+            if val not in lst and len(lst) < 50:
+                lst.append(val)
+
+        for mv in re.finditer(r'(?:<<set\s+\$([A-Za-z_]\w*)\s+to|\$([A-Za-z_]\w*)\s*(?:=|===|==|to|is)|State\.variables\.([A-Za-z_]\w*)\s*=)\s*[\'"]([A-Za-z0-9_./-]{0,40})[\'"]', combined):
+            sv_n = '$' + (mv.group(1) or mv.group(2) or mv.group(3))
+            _add_global_sv(sv_n, mv.group(4))
+
+        # Propagate array choices assigned to State.variables.<var> inside individual scopes (e.g. `outcomes = [...]; resultKey = outcomes[idx]; State.variables.x = resultKey`)
+        for sc in scopes:
+            if 'State.variables.' not in sc or '[' not in sc:
+                continue
+            sc_arrays = {}
+            for ma in re.finditer(r'(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*\[([^\]]{1,1000})\]', sc):
+                sc_arrays[ma.group(1)] = re.findall(r'[\'"]([A-Za-z0-9_./-]{1,40})[\'"]', ma.group(2))
+            sc_arr_vars = {}
+            for mav in re.finditer(r'(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)(?:\.random\(\)|\[)', sc):
+                if mav.group(2) in sc_arrays:
+                    sc_arr_vars[mav.group(1)] = sc_arrays[mav.group(2)]
+            for m_sv in re.finditer(r'State\.variables\.([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\b', sc):
+                sv_n = '$' + m_sv.group(1)
+                src = m_sv.group(2)
+                for val in sc_arr_vars.get(src, []) or sc_arrays.get(src, []):
+                    _add_global_sv(sv_n, val)
+
+        def _collect_scope_bindings(scope_text):
+            vars_map = {}
+            arrays_map = {}
+            obj_props = {}
+
+            def _add_var(vname, val):
+                if not vname:
+                    return
+                lst = vars_map.setdefault(vname, [])
+                if val not in lst and len(lst) < 60:
+                    lst.append(val)
+
+            # Array literals: const/let/var arr = ['a', 'b'] or <<set _arr to ['a', 'b']>>
+            for ma in re.finditer(r'(?:(?:const|let|var)\s+|<<set\s+)([$_A-Za-z][\w$]*)\s*(?:=|to)\s*\[([^\]]{1,2000})\]', scope_text):
+                aname = ma.group(1)
+                items = re.findall(r'[\'"]([A-Za-z0-9_./-]{1,60})[\'"]', ma.group(2))
+                if items:
+                    arr_list = arrays_map.setdefault(aname, [])
+                    for it in items:
+                        if it not in arr_list and len(arr_list) < 80:
+                            arr_list.append(it)
+
+            # Array .push("a", "b", ...)
+            for mp in re.finditer(r'([$_A-Za-z][\w$]*)\.push\(([^)\r\n]{1,1000})\)', scope_text):
+                aname = mp.group(1)
+                args_str = mp.group(2)
+                if '+' in args_str or '(' in args_str:
                     continue
-                if var_expr not in var_val_cache:
-                    short_name = var_expr.lstrip('$').split('.')[-1]
-                    escaped_v = re.escape(var_expr)
-                    nums = [int(x) for x in re.findall(escaped_v + r'\s*(?:=|to|is|gte|gt|lte|lt|===|==|>=|<=)\s*(\d+)\b', combined)]
-                    nums += [int(x) for x in re.findall(r'\b' + re.escape(short_name) + r'\s*:\s*(\d+)\b', combined)]
-                    small_nums = [n for n in nums if 0 <= n <= 20]
-                    vals = []
-                    if small_nums and (max(small_nums) - min(small_nums)) <= 10:
-                        hi = max(small_nums) + (1 if re.search(escaped_v + r'\s*(?:\+=|\+\+)', combined) else 0)
-                        vals = [str(idx) for idx in range(min(small_nums), min(hi, 12) + 1)]
+                items = re.findall(r'[\'"]([A-Za-z0-9_./-]{1,60})[\'"]', args_str)
+                if items:
+                    arr_list = arrays_map.setdefault(aname, [])
+                    for it in items:
+                        if it not in arr_list and len(arr_list) < 80:
+                            arr_list.append(it)
+
+            # Bounded numeric loops: for (let i = 1; i <= 13; i++) and <<for _i to 1; _i <= 50; _i++>>
+            for ml in re.finditer(r'for\s*\(\s*(?:let|var|const)?\s*([A-Za-z_$][\w$]*)\s*=\s*(\d+)\s*;\s*\1\s*(<=|<)\s*(\d+)\b', scope_text):
+                vname, lo, op, hi = ml.group(1), int(ml.group(2)), ml.group(3), int(ml.group(4))
+                hi_incl = hi if op == '<=' else hi - 1
+                if 0 <= lo <= hi_incl and (hi_incl - lo) <= 60:
+                    for n in range(lo, hi_incl + 1):
+                        _add_var(vname, str(n))
+
+            for ml in re.finditer(r'<<for\s+([$_][A-Za-z0-9_]+)\s+to\s+(\d+)\s*;\s*\1\s*(?:<=|lte|<|lt)\s*(\d+)\b', scope_text):
+                vname, lo, hi = ml.group(1), int(ml.group(2)), int(ml.group(3))
+                if 0 <= lo <= hi and (hi - lo) <= 60:
+                    for n in range(lo, hi + 1):
+                        _add_var(vname, str(n))
+
+            # Ternary assignments: const pre = cond ? "rn" : "an"
+            for mt in re.finditer(r'(?:(?:const|let|var)\s+|<<set\s+)([$_A-Za-z][\w$]*)\s*(?:=|to)\s*[^;?\r\n]+\?\s*[\'"]([A-Za-z0-9_./-]{0,40})[\'"]\s*:\s*[\'"]([A-Za-z0-9_./-]{0,40})[\'"]', scope_text):
+                _add_var(mt.group(1), mt.group(2))
+                _add_var(mt.group(1), mt.group(3))
+
+            # Direct string/numeric assignments: var x = "abc" / <<set _x to "abc">>
+            for ms in re.finditer(r'(?:(?:const|let|var)\s+|<<set\s+)([$_A-Za-z][\w$.]*)\s*(?:=|to)\s*[\'"]([A-Za-z0-9_./-]{0,60})[\'"]', scope_text):
+                _add_var(ms.group(1), ms.group(2))
+
+            # Conditional comparisons: if ($var is "abc") / x === "abc"
+            for mc in re.finditer(r'([$_A-Za-z][\w$.]*)\s*(?:is|===|==)\s*[\'"]([A-Za-z0-9_./-]{1,40})[\'"]', scope_text):
+                _add_var(mc.group(1), mc.group(2))
+
+            # Propagate array random()/index selections: $cur = _arr.random() or arr[...] or State.variables.foo = arr[...]
+            for mr in re.finditer(r'(?:(?:const|let|var)\s+|<<set\s+)?(?:State\.variables\.([A-Za-z_]\w*)|([$_A-Za-z][\w$.]*))\s*(?:=|to)\s*([$_A-Za-z][\w$]*)(?:\.random\(\)|\[[^\]]+\])', scope_text):
+                dst_v = ('$' + mr.group(1)) if mr.group(1) else mr.group(2)
+                src_arr = mr.group(3)
+                for it in arrays_map.get(src_arr, []):
+                    _add_var(dst_v, it)
+                # Follow one-hop alias if src_arr is assigned from another var, e.g. resultKey = outcomes[idx]; State.variables.x = resultKey
+            for ms_alias in re.finditer(r'State\.variables\.([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;', scope_text):
+                dst_v, src_v = '$' + ms_alias.group(1), ms_alias.group(2)
+                for sv in vars_map.get(src_v, []):
+                    _add_var(dst_v, sv)
+
+            # Collect JS object keys where values look like sprites/assets or nested objects (e.g. sprites: { walk_down: ..., idle_down: ... })
+            for m_sp in re.finditer(r'\bsprites\s*:\s*\{([^}]{1,1500})\}', scope_text):
+                for sk in re.findall(r'\b([A-Za-z0-9_-]{2,30})\s*:', m_sp.group(1)):
+                    for kv in ('spriteName', 'sprite', 'key', 'name'):
+                        if kv in scope_text:
+                            _add_var(kv, sk)
+
+            # Simple prefix+index variable derivations: <<set _itemID to "item" + _i>>
+            for md in re.finditer(r'(?:(?:const|let|var)\s+|<<set\s+)([$_A-Za-z][\w$]*)\s*(?:=|to)\s*[\'"]([A-Za-z0-9_-]{1,24})[\'"]\s*\+\s*([$_A-Za-z][\w$]*)\b', scope_text):
+                dst_v, pfx_lit, src_v = md.group(1), md.group(2), md.group(3)
+                for sv in vars_map.get(src_v, []):
+                    _add_var(dst_v, pfx_lit + sv)
+
+            # Call-site arguments for helper functions in the same scope: function getImg(name, type) { ... }
+            for mf in re.finditer(r'function\s+([A-Za-z_]\w*)\s*\(([^)]+)\)', scope_text):
+                fname = mf.group(1)
+                params = [p.strip() for p in mf.group(2).split(',') if p.strip()]
+                if not params or len(params) > 4:
+                    continue
+                for mcall in re.finditer(r'\b' + re.escape(fname) + r'\s*\(([^()\r\n]{1,200})\)', scope_text):
+                    raw_args = [a.strip() for a in mcall.group(1).split(',')]
+                    if len(raw_args) != len(params):
+                        continue
+                    for param_name, arg_expr in zip(params, raw_args):
+                        m_q = re.match(r'^[\'"]([A-Za-z0-9_./-]{1,60})[\'"]$', arg_expr)
+                        if m_q:
+                            _add_var(param_name, m_q.group(1))
+                        elif re.match(r'^[A-Za-z_]\w*\s*\+\s*\d+$', arg_expr):
+                            # e.g. i + 1 over data array
+                            pass
+                        elif '.' in arg_expr:
+                            prop_k = arg_expr.split('.')[-1].strip()
+                            for pv in obj_props.get(prop_k, []) or global_prop_vals.get(prop_k, []):
+                                _add_var(param_name, pv)
+
+            # Local object properties in scope: prop: "val"
+            for mv in re.finditer(r'\b([A-Za-z_]\w*)\s*:\s*[\'"]([A-Za-z0-9_./-]{1,60})[\'"]', scope_text):
+                pn, pv = mv.group(1), mv.group(2).strip()
+                if pn in ('cat', 'icon', 'title', 'desc', 'caption', 'note', 'text', 't', 'c', 'h', 's', 'l', 'old', 'new', 'err', 'prompt'):
+                    continue
+                if pn == 'name' and (' ' in pv or len(pv) > 25):
+                    continue
+                lst = obj_props.setdefault(pn, [])
+                if pv not in lst and len(lst) < 120:
+                    lst.append(pv)
+
+            # Variable aliases like `var idx = i;` or `<<set _act to $selected_outcome>>`
+            for mal in re.finditer(r'(?:\b(?:var|let|const)\s+([A-Za-z_]\w*)\s*=|<<set\s+([$_A-Za-z]\w*)\s+to)\s*([$_A-Za-z][\w$]*)\s*(?:;|>>)', scope_text):
+                dst_v = mal.group(1) or mal.group(2)
+                src_v = mal.group(3)
+                if src_v in vars_map:
+                    for sv in vars_map[src_v]:
+                        _add_var(dst_v, sv)
+                elif src_v in global_story_vars:
+                    for sv in global_story_vars[src_v]:
+                        _add_var(dst_v, sv)
+
+            # Re-run function call arg propagation now that obj_props & vars_map are populated
+            fn_defs = list(re.finditer(r'(?:function\s+([A-Za-z_]\w*)|(?:window\.|setup\.|(?:var|let|const)\s+)([A-Za-z_]\w*)\s*=\s*function)\s*\(([^)]+)\)', scope_text))
+            for mf in fn_defs:
+                fname = mf.group(1) or mf.group(2)
+                params = [p.strip() for p in mf.group(3).split(',') if p.strip()]
+                if not params or len(params) > 4:
+                    continue
+                for mcall in re.finditer(r'\b' + re.escape(fname) + r'\s*\(([^()\r\n]{1,200})\)', scope_text):
+                    raw_args = [a.strip() for a in mcall.group(1).split(',')]
+                    if len(raw_args) != len(params):
+                        continue
+                    for param_name, arg_expr in zip(params, raw_args):
+                        m_prop_arg = re.match(r'^[\w$.\[\]]+\.([A-Za-z_]\w*)$', arg_expr)
+                        if m_prop_arg:
+                            pk = m_prop_arg.group(1)
+                            for pv in obj_props.get(pk, []) or global_prop_vals.get(pk, []):
+                                _add_var(param_name, pv)
+                        elif re.match(r'^[\w$]+\s*\+\s*1$', arg_expr):
+                            for n in range(1, 21):
+                                _add_var(param_name, str(n))
+                        elif arg_expr in vars_map:
+                            for sv in vars_map[arg_expr]:
+                                _add_var(param_name, sv)
+
+            # Common numeric count props like `count: 10` or `for (var i = 1; i <= g.count; i++)`
+            for mcnt in re.finditer(r'\bcount\s*:\s*(\d+)\b', scope_text):
+                hi = int(mcnt.group(1))
+                if 1 <= hi <= 40:
+                    for idx_v in ('i', 'idx', '_i', 'num'):
+                        if idx_v in scope_text:
+                            for n in range(1, hi + 1):
+                                _add_var(idx_v, str(n))
+            for mcnt_loop in re.finditer(r'for\s*\(\s*(?:var|let|const)?\s*([A-Za-z_]\w*)\s*=\s*(\d+)\s*;\s*\1\s*<=\s*[A-Za-z_$][\w$]*\.count\b', scope_text):
+                lv, lo = mcnt_loop.group(1), int(mcnt_loop.group(2))
+                max_c = max((int(x) for x in global_prop_vals.get('count', []) if x.isdigit()), default=15)
+                if 0 <= lo <= min(max_c, 30):
+                    for n in range(lo, min(max_c, 30) + 1):
+                        _add_var(lv, str(n))
+                        if 'idx' in scope_text:
+                            _add_var('idx', str(n))
+
+            return vars_map, arrays_map, obj_props
+
+        def _split_plus_expr(expr_line):
+            parts = []
+            buf = []
+            in_q = None
+            paren_depth = 0
+            for ch in expr_line:
+                if in_q:
+                    buf.append(ch)
+                    if ch == in_q and (len(buf) < 2 or buf[-2] != '\\'):
+                        in_q = None
+                else:
+                    if ch in ('"', "'", '`'):
+                        in_q = ch
+                        buf.append(ch)
+                    elif ch == '(':
+                        paren_depth += 1
+                        buf.append(ch)
+                    elif ch == ')':
+                        paren_depth = max(0, paren_depth - 1)
+                        buf.append(ch)
+                    elif ch == '+' and paren_depth == 0:
+                        parts.append(''.join(buf).strip())
+                        buf = []
                     else:
-                        str_vals = re.findall(escaped_v + r'\s*(?:=|to|is|===|==)\s*[\'"]([A-Za-z0-9_-]{1,32})[\'"]', combined)
-                        for sv in str_vals:
-                            if sv not in vals:
-                                vals.append(sv)
-                            if len(vals) >= 30:
-                                break
-                    var_val_cache[var_expr] = vals
-                for val in var_val_cache[var_expr]:
-                    c = clean_relative_path(f"{dir_pfx}{name_pfx}{val}{ext}")
+                        buf.append(ch)
+            if buf:
+                parts.append(''.join(buf).strip())
+            return parts
+
+        def _resolve_token_options(tok, vars_map, obj_props, scope_text):
+            tok = tok.strip()
+            if not tok:
+                return []
+            # Skip known runtime CDN prefix expressions so relative path stays clean
+            if re.match(r'^(?:setup|S|SugarCube\.setup)\.(?:Image|Video|Sound)Path$|^(?:_urlPre|_urlSuf)$', tok):
+                return [""]
+            # Quoted literal
+            m_q = re.match(r'^([\'"])(.*?)\1$', tok)
+            if m_q:
+                return [m_q.group(2)]
+            # Strip trailing .toLowerCase() / .toUpperCase() / .toUpperFirst()
+            tok_clean = re.sub(r'\.(?:toLowerCase|toUpperCase|toUpperFirst|trim)\(\)$', '', tok)
+            # Inline ternary (cond ? "a" : "b")
+            m_ter = re.match(r'^\(?[^?()]+\?\s*[\'"]([A-Za-z0-9_./-]{0,30})[\'"]\s*:\s*[\'"]([A-Za-z0-9_./-]{0,30})[\'"]\)?$', tok_clean)
+            if m_ter:
+                return list(dict.fromkeys([m_ter.group(1), m_ter.group(2)]))
+            # random(a, b) or randomInteger(a, b)
+            m_rnd = re.match(r'^(?:random|randomInteger)\(\s*(\d+)\s*,\s*(\d+)\s*\)$', tok_clean, re.I)
+            if m_rnd:
+                lo, hi = int(m_rnd.group(1)), int(m_rnd.group(2))
+                if 0 <= hi - lo <= 100:
+                    return [str(n) for n in range(lo, hi + 1)]
+            # (1 + Math.floor(Math.random() * N)) or Math.floor(Math.random() * N) + 1
+            m_mr1 = re.match(r'^\(?\s*1\s*\+\s*Math\.floor\(\s*Math\.random\(\)\s*\*\s*(\d+)\s*\)\s*\)?$', tok_clean)
+            if m_mr1:
+                n = int(m_mr1.group(1))
+                if 1 <= n <= 50:
+                    return [str(i) for i in range(1, n + 1)]
+            # Property access obj.prop -> scope obj_props then global_prop_vals
+            m_prop = re.match(r'^[A-Za-z_$][\w$]*\.([A-Za-z_]\w*)$', tok_clean)
+            if m_prop:
+                pk = m_prop.group(1)
+                vals = obj_props.get(pk) or global_prop_vals.get(pk) or []
+                if '.toLowerCase()' in tok:
+                    vals = [v.lower() for v in vals]
+                elif '.toUpperCase()' in tok:
+                    vals = [v.upper() for v in vals]
+                return vals[:80]
+            # Direct variable lookup
+            if tok_clean in vars_map:
+                vals = vars_map[tok_clean]
+                if '.toLowerCase()' in tok:
+                    vals = [v.lower() for v in vals]
+                elif '.toUpperCase()' in tok:
+                    vals = [v.upper() for v in vals]
+                return vals[:60]
+            # Case-insensitive or bare-underscore lookup fallback in global or scope
+            if re.match(r'^[\$A-Za-z_][\w$.]*$', tok_clean):
+                # Check if bare loop var i without explicit for-header bound
+                if tok_clean in ('i', '_i', 'idx', 'num') and tok_clean not in vars_map:
+                    return []
+                # Fallback: check precomputed global $storyVars lookup (O(1))
+                if tok_clean in global_story_vars:
+                    found = list(global_story_vars[tok_clean])
+                    if '.toLowerCase()' in tok:
+                        found = [v.lower() for v in found]
+                    elif '.toUpperCase()' in tok:
+                        found = [v.upper() for v in found]
+                    return found
+            return []
+
+        def _expand_options_product(slot_lists, limit=400):
+            total = 1
+            for s in slot_lists:
+                if not s:
+                    return []
+                total *= len(s)
+                if total > limit:
+                    return []
+            res = [""]
+            for s in slot_lists:
+                res = [pfx + opt for pfx in res for opt in s]
+            return res
+
+        def _extract_concat_branches(raw_expr):
+            expr = re.sub(r'^.*?(?:=|return|@?src\s*=|<<(?:set|print)\s+[^\'"`(+]+(?:to)?)\s*', '', raw_expr.strip(), flags=re.I)
+            expr = expr.strip(' \t')
+            # Strip trailing backtick or parens from SugarCube macro args like <<sceneImg `"img/..." + x + ".webp"` ...>>
+            if expr.startswith('`') and expr.endswith('`'):
+                expr = expr[1:-1].strip()
+            # Peel leading function wrapper calls like push(...) or getImagePath(...)
+            for _ in range(3):
+                m_fn = re.match(r'^[A-Za-z_$][\w$.]*\((.*)\)$', expr)
+                if m_fn:
+                    expr = m_fn.group(1).strip()
+                    continue
+                m_open_fn = re.match(r'^[A-Za-z_$][\w$.]*\((.+)$', expr)
+                if m_open_fn and expr.count('(') > expr.count(')'):
+                    expr = m_open_fn.group(1).strip()
+                    continue
+                if expr.startswith('`') and expr.endswith('`'):
+                    expr = expr[1:-1].strip()
+                    continue
+                break
+
+            # Split top-level ternary (cond ? branchA : branchB) outside quotes/parens
+            def _find_top_level_char(s, target_ch):
+                q = None
+                pd = 0
+                for idx_c, ch in enumerate(s):
+                    if q:
+                        if ch == q and (idx_c == 0 or s[idx_c - 1] != '\\'):
+                            q = None
+                    else:
+                        if ch in ('"', "'", '`'):
+                            q = ch
+                        elif ch == '(':
+                            pd += 1
+                        elif ch == ')':
+                            pd = max(0, pd - 1)
+                        elif ch == target_ch and pd == 0:
+                            return idx_c
+                return -1
+
+            branches = []
+            q_idx = _find_top_level_char(expr, '?')
+            if q_idx != -1:
+                rest = expr[q_idx + 1:].strip()
+                c_idx = _find_top_level_char(rest, ':')
+                if c_idx != -1:
+                    branches = [rest[:c_idx].strip(), rest[c_idx + 1:].strip()]
+            if not branches:
+                branches = [expr]
+
+            cleaned = []
+            for b in branches:
+                b = b.strip()
+                while len(b) >= 2 and ((b[0] == '(' and b[-1] == ')') or (b[0] == '`' and b[-1] == '`')):
+                    b = b[1:-1].strip()
+                if b and '+' in b:
+                    cleaned.append(b)
+            return cleaned
+
+        # Run scoped discovery across every passage/script scope
+        ext_tail_re = re.compile(r'([^\r\n;={}`]*?\+\s*(?:[\'"][^\'"\r\n]*?\.(?:' + ext_pattern + r')(?:\?[^\'"]*)?[\'"]))', re.I)
+        bt_concat_re = re.compile(r'`([^`\r\n]*?\+\s*[\'"][^\'"\r\n]*?\.(?:' + ext_pattern + r')[\'"])`', re.I)
+        for scope_text in scopes:
+            if '.' not in scope_text:
+                continue
+            vars_map, arrays_map, obj_props = _collect_scope_bindings(scope_text)
+
+            # Collect folder base prefixes mentioned in this scope (e.g. "img/scenes/chapter1/", "characters/avatars/")
+            scope_dirs = set()
+            for md in re.finditer(r'[\'"]([A-Za-z0-9_./-]+/)[\'"]', scope_text):
+                d_str = md.group(1).lstrip('/')
+                if d_str.startswith(('http://', 'https://', 'data:', '//')):
+                    continue
+                if d_str.lower().startswith(std_media_prefixes):
+                    scope_dirs.add(d_str)
+                elif any(d_str.lower().startswith(sub) for sub in ('locked/', 'scenes/', 'headshots/', 'portraits/', 'characters/', 'avatars/', 'sprites/', 'bg/', 'ui/', 'cg/', 'events/')) and helper_roots:
+                    for hr in helper_roots:
+                        scope_dirs.add(hr + d_str)
+
+            # Multi-part `+` concatenation chains ending in a media extension (normal + backtick-wrapped SugarCube args)
+            expr_matches = [m.group(1) for m in bt_concat_re.finditer(scope_text)] + [m.group(1) for m in ext_tail_re.finditer(scope_text)]
+            for m_raw in expr_matches:
+                for raw_expr in _extract_concat_branches(m_raw):
+                    parts = _split_plus_expr(raw_expr)
+                    if len(parts) < 2 or len(parts) > 7:
+                        continue
+                    slot_lists = [_resolve_token_options(pt, vars_map, obj_props, scope_text) for pt in parts]
+                    expanded = _expand_options_product(slot_lists, limit=400)
+                    for cand in expanded:
+                        cand_clean = cand.split('?')[0].split('#')[0].replace('//', '/').lstrip('/')
+                        if '/' in cand_clean:
+                            # Handle helper-prefixed paths like "locked/riley/selfies/..." when helper prepends "img/"
+                            if not cand_clean.lower().startswith(std_media_prefixes) and helper_roots:
+                                for hr in helper_roots:
+                                    c_hr = clean_relative_path(hr + cand_clean)
+                                    if c_hr:
+                                        dynamic_assets.add(c_hr)
+                            c = clean_relative_path(cand_clean)
+                            if c:
+                                dynamic_assets.add(c)
+                        else:
+                            # Bare filename generated inside scope (e.g. "rn" + i + ".webp"): combine with scope media directories
+                            for sd in scope_dirs:
+                                c = clean_relative_path(sd + cand_clean)
+                                if c:
+                                    dynamic_assets.add(c)
+
+            # Template literals inside scope: `img/.../${var}-...webp`
+            tmpl_regex = re.compile(r'`([^`\r\n]{3,260}\.(?:' + ext_pattern + r'))`', re.I)
+            for tm in tmpl_regex.finditer(scope_text):
+                raw_tmpl = tm.group(1).strip()
+                if '${' not in raw_tmpl or '<' in raw_tmpl or '>' in raw_tmpl or raw_tmpl.startswith(('http://', 'https://')):
+                    continue
+                placeholders = list(re.finditer(r'\$\{([^}\r\n]+)\}', raw_tmpl))
+                if not placeholders or len(placeholders) > 4:
+                    continue
+                options_per_slot = []
+                possible = True
+                for ph in placeholders:
+                    expr = ph.group(1).strip()
+                    slot_opts = _resolve_token_options(expr, vars_map, obj_props, scope_text)
+                    if not slot_opts and ('?' in expr or ':' in expr):
+                        lits = re.findall(r'[\'"]([A-Za-z0-9_./-]{0,40})[\'"]', expr)
+                        slot_opts = list(dict.fromkeys(lits))
+                    if "" in slot_opts:
+                        slot_opts.remove("")
+                        slot_opts.insert(0, "")
+                    if not slot_opts:
+                        possible = False
+                        break
+                    options_per_slot.append(slot_opts)
+                if not possible:
+                    continue
+                total_combos = 1
+                for opts in options_per_slot:
+                    total_combos *= len(opts)
+                    if total_combos > 400:
+                        possible = False
+                        break
+                if not possible:
+                    continue
+                expanded = [raw_tmpl]
+                for ph, opts in zip(placeholders, options_per_slot):
+                    token = ph.group(0)
+                    expanded = [b.replace(token, o, 1) for b in expanded for o in opts]
+                for cand in expanded:
+                    c = clean_relative_path(cand.replace('//', '/'))
                     if c:
                         dynamic_assets.add(c)
 
-        # 6. Look for explicit img/video properties in setup or object presets
+            # Single-quoted helper-root relative calls with property values, e.g. artPath("locked/riley/joi/" + g.still) or imgPath(...)
+            # Already handled above when `+` concat runs, plus check bare object property media files paired with scope dirs
+            for prop_k in ('still', 'file', 'img', 'sprite', 'image'):
+                if prop_k in obj_props:
+                    for pv in obj_props[prop_k]:
+                        if '.' in pv and pv.rsplit('.', 1)[-1].lower() in PURE_MEDIA_EXTENSIONS:
+                            if '/' in pv:
+                                c = clean_relative_path(pv)
+                                if c:
+                                    dynamic_assets.add(c)
+                            else:
+                                for sd in scope_dirs:
+                                    c = clean_relative_path(sd + pv)
+                                    if c:
+                                        dynamic_assets.add(c)
+
+        # 5. Look for explicit img/video properties in setup or object presets
         for m in re.finditer(r'(?:img|video|profile|fight|image|bg|sound|audio)\s*:\s*[\'"]([^\'"\r\n\t<>]+)[\'"]', combined):
             val = m.group(1).strip()
             if "." in val and ("/" in val or any(val.lower().endswith(ext) for ext in ['.webp', '.png', '.jpg', '.webm', '.mp4', '.ogg', '.mp3'])):
                 dynamic_assets.add(val.replace('\\', '/').lstrip('/'))
 
-        # 7. Expand JS template literals containing ${...} placeholders (e.g. setup.portraitSrc & _od face paths)
-        ext_pattern = '|'.join(sorted(PURE_MEDIA_EXTENSIONS, key=len, reverse=True))
-        tmpl_regex = re.compile(r'`([^`\r\n]{3,260}\.(?:' + ext_pattern + r'))`', re.I)
-        prop_val_cache = {}
-        var_str_cache = {}
-        seen_templates = set()
-        for tm in tmpl_regex.finditer(combined):
-            raw_tmpl = tm.group(1).strip()
-            if '${' not in raw_tmpl or '<' in raw_tmpl or '>' in raw_tmpl or raw_tmpl.startswith(('http://', 'https://')):
-                continue
-            if raw_tmpl in seen_templates:
-                continue
-            seen_templates.add(raw_tmpl)
-            placeholders = list(re.finditer(r'\$\{([^}\r\n]+)\}', raw_tmpl))
-            if not placeholders or len(placeholders) > 3:
-                continue
-
-            options_per_slot = []
-            possible = True
-            for ph in placeholders:
-                expr = ph.group(1).strip()
-                slot_opts = []
-
-                # Case A: Ternary / string literals inside ${...} (e.g. cond ? "/old" : "")
-                if '?' in expr or ':' in expr:
-                    lits = re.findall(r'[\'"]([A-Za-z0-9_./-]{0,40})[\'"]', expr)
-                    for lit in lits:
-                        if lit not in slot_opts:
-                            slot_opts.append(lit)
-                    # Put empty string first so default/current assets download before optional alternates like /old
-                    if "" in slot_opts:
-                        slot_opts.remove("")
-                        slot_opts.insert(0, "")
-
-                # Case B: Property access ${obj.prop} -> gather clean values from object literals (`prop: "val"`)
-                if not slot_opts:
-                    m_prop = re.match(r'^[A-Za-z_$][\w$]*\.([A-Za-z_]\w*)$', expr)
-                    if m_prop:
-                        prop_name = m_prop.group(1)
-                        if prop_name not in prop_val_cache:
-                            found_vals = []
-                            for mv in re.finditer(r'\b' + re.escape(prop_name) + r'\s*:\s*[\'"]([A-Za-z0-9_/-]{1,40})[\'"]', combined):
-                                v_str = mv.group(1).strip()
-                                if v_str not in found_vals:
-                                    found_vals.append(v_str)
-                                    if len(found_vals) >= 150:
-                                        break
-                            prop_val_cache[prop_name] = found_vals
-                        slot_opts = prop_val_cache[prop_name]
-
-                # Case C: Simple local/story variable ${var} -> gather string assignments (`_od to "/old"`, `var = ""`)
-                if not slot_opts and re.match(r'^[\$A-Za-z_][\w$.]*$', expr):
-                    if expr not in var_str_cache:
-                        ev = re.escape(expr)
-                        found_v = []
-                        for mv in re.finditer(r'(?:<<set\s+' + ev + r'\s+to|\b' + ev + r'\s*(?:=|===|==|to))\s*[\'"]([A-Za-z0-9_./-]{0,40})[\'"]', combined):
-                            v_str = mv.group(1)
-                            if v_str not in found_v:
-                                found_v.append(v_str)
-                                if len(found_v) >= 25:
-                                    break
-                        if "" in found_v:
-                            found_v.remove("")
-                            found_v.insert(0, "")
-                        var_str_cache[expr] = found_v
-                    slot_opts = var_str_cache[expr]
-
-                if not slot_opts:
-                    possible = False
-                    break
-                options_per_slot.append(slot_opts)
-
-            if not possible:
-                continue
-
-            total_combos = 1
-            for opts in options_per_slot:
-                total_combos *= len(opts)
-                if total_combos > 300:
-                    possible = False
-                    break
-            if not possible:
-                continue
-
-            expanded = [raw_tmpl]
-            for ph, opts in zip(placeholders, options_per_slot):
-                token = ph.group(0)
-                next_expanded = []
-                for base_str in expanded:
-                    for opt in opts:
-                        next_expanded.append(base_str.replace(token, opt, 1))
-                expanded = next_expanded
-
-            for cand in expanded:
-                c = clean_relative_path(cand.replace('//', '/'))
-                if c:
-                    dynamic_assets.add(c)
-
         return dynamic_assets
+
+    @staticmethod
+    def _extract_replace_transforms(combined_text):
+        """Detects path variant .replace() transforms (e.g. `-real`, `/real/`)."""
+        ext_suffixes = []   # list of (ext_or_none, suffix) e.g. (None, '-real'), ('.webp', '-real')
+        dir_swaps = []      # list of (src_dir, dst_dir) e.g. ('img/headshots/', 'img/headshots/real/')
+        seen_suf = set()
+        seen_dir = set()
+
+        # Regex extension suffix insertion: .replace(/(\.[a-z]+)/i, "-real$1") or .replace(/\.webp$/, "-real.webp")
+        for m in re.finditer(r'\.replace\(\s*/\(\\?\.[a-zA-Z0-9\[\]_-]+\)/[a-z]*\s*,\s*[\'"]([A-Za-z0-9_-]{1,20})\$1[\'"]\s*\)', combined_text):
+            suf = m.group(1)
+            if (None, suf) not in seen_suf:
+                seen_suf.add((None, suf))
+                ext_suffixes.append((None, suf))
+
+        for m in re.finditer(r'\.replace\(\s*/\\(\.[a-z]{2,5})\$?/[a-z]*\s*,\s*[\'"]([A-Za-z0-9_-]{1,20})(\.[a-z]{2,5})[\'"]\s*\)', combined_text, re.I):
+            ext, suf, ext2 = m.group(1).lower(), m.group(2), m.group(3).lower()
+            if ext == ext2 and (ext, suf) not in seen_suf:
+                seen_suf.add((ext, suf))
+                ext_suffixes.append((ext, suf))
+
+        # Literal extension suffix insertion: .replace(".webp", "-real.webp")
+        for m in re.finditer(r'\.replace\(\s*[\'"](\.[a-z]{2,5})[\'"]\s*,\s*[\'"]([A-Za-z0-9_-]{1,20})\1[\'"]\s*\)', combined_text, re.I):
+            ext, suf = m.group(1).lower(), m.group(2)
+            if (ext, suf) not in seen_suf:
+                seen_suf.add((ext, suf))
+                ext_suffixes.append((ext, suf))
+
+        # Directory path swaps: .replace("img/headshots/", "img/headshots/real/")
+        for m in re.finditer(r'\.replace\(\s*[\'"]([A-Za-z0-9_./-]+/)[\'"]\s*,\s*[\'"]([A-Za-z0-9_./-]+/)[\'"]\s*\)', combined_text):
+            src_d, dst_d = m.group(1).lstrip('/'), m.group(2).lstrip('/')
+            if src_d != dst_d and (src_d, dst_d) not in seen_dir:
+                seen_dir.add((src_d, dst_d))
+                dir_swaps.append((src_d, dst_d))
+
+        return ext_suffixes, dir_swaps
+
+    @staticmethod
+    def _apply_replace_transforms(assets_list, ext_suffixes, dir_swaps):
+        """Generates variant paths for discovered assets based on detected .replace() rules."""
+        if not ext_suffixes and not dir_swaps:
+            return []
+        variants = []
+        seen = set(assets_list)
+        img_exts = ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif')
+        for rel in assets_list:
+            rel_lower = rel.lower()
+            if '/' not in rel:
+                continue
+            for src_d, dst_d in dir_swaps:
+                if rel.startswith(src_d):
+                    cand = dst_d + rel[len(src_d):]
+                    if cand not in seen:
+                        seen.add(cand)
+                        variants.append(cand)
+            if rel_lower.endswith(img_exts):
+                stem, ext = os.path.splitext(rel)
+                for target_ext, suf in ext_suffixes:
+                    if target_ext and ext.lower() != target_ext:
+                        continue
+                    if stem.lower().endswith(suf.lower()):
+                        continue
+                    cand = f"{stem}{suf}{ext}"
+                    if cand not in seen:
+                        seen.add(cand)
+                        variants.append(cand)
+        return variants
 
     @staticmethod
     def parse_story(html_content, game_url, metadata, session=None, verify_ssl=True):
@@ -1676,6 +2119,10 @@ class SugarCubeHandler:
         std_vid_prefixes = ('videos/', 'video/', 'movies/', 'media/', 'assets/')
         std_snd_prefixes = ('sounds/', 'sound/', 'audio/', 'music/', 'media/', 'assets/')
 
+        local_img_pfx = "" if image_prefix.lower().startswith(('http://', 'https://')) else image_prefix
+        local_vid_pfx = "" if video_prefix.lower().startswith(('http://', 'https://')) else video_prefix
+        local_snd_pfx = "" if sound_prefix.lower().startswith(('http://', 'https://')) else sound_prefix
+
         def resolve_media_path(raw_path, allow_prefix=False):
             c = clean_relative_path(raw_path)
             if not c:
@@ -1684,17 +2131,17 @@ class SugarCubeHandler:
             is_bare = '/' not in c
             has_std_root = c_lower.startswith(std_media_roots)
             if c_lower.endswith(vid_exts):
-                use_pfx = allow_prefix or is_bare or (not has_std_root and video_prefix.lower() in std_vid_prefixes)
-                if use_pfx and video_prefix and not c_lower.startswith(video_prefix.lower()):
-                    c = (video_prefix + c).replace('\\', '/')
+                use_pfx = allow_prefix or is_bare or (not has_std_root and local_vid_pfx.lower() in std_vid_prefixes)
+                if use_pfx and local_vid_pfx and not c_lower.startswith(local_vid_pfx.lower()):
+                    c = (local_vid_pfx + c).replace('\\', '/')
             elif c_lower.endswith(img_exts):
-                use_pfx = allow_prefix or is_bare or (not has_std_root and image_prefix.lower() in std_img_prefixes)
-                if use_pfx and image_prefix and not c_lower.startswith(image_prefix.lower()):
-                    c = (image_prefix + c).replace('\\', '/')
+                use_pfx = allow_prefix or is_bare or (not has_std_root and local_img_pfx.lower() in std_img_prefixes)
+                if use_pfx and local_img_pfx and not c_lower.startswith(local_img_pfx.lower()):
+                    c = (local_img_pfx + c).replace('\\', '/')
             elif c_lower.endswith(snd_exts):
-                use_pfx = allow_prefix or is_bare or (not has_std_root and sound_prefix.lower() in std_snd_prefixes)
-                if use_pfx and sound_prefix and not c_lower.startswith(sound_prefix.lower()):
-                    c = (sound_prefix + c).replace('\\', '/')
+                use_pfx = allow_prefix or is_bare or (not has_std_root and local_snd_pfx.lower() in std_snd_prefixes)
+                if use_pfx and local_snd_pfx and not c_lower.startswith(local_snd_pfx.lower()):
+                    c = (local_snd_pfx + c).replace('\\', '/')
             return c
 
         # 5. Extract assets per passage in story progression order
@@ -1889,6 +2336,16 @@ class SugarCubeHandler:
             if c and c not in seen_assets:
                 seen_assets.add(c)
                 discovered_assets.append(c)
+
+        # Apply detected path variant .replace() transforms (e.g. `-real` art style or `/real/` folder variants)
+        combined_text = unescaped + ("\n" + extra_text if extra_text else "")
+        ext_suffixes, dir_swaps = SugarCubeHandler._extract_replace_transforms(combined_text)
+        if ext_suffixes or dir_swaps:
+            replace_variants = SugarCubeHandler._apply_replace_transforms(discovered_assets, ext_suffixes, dir_swaps)
+            for rv in replace_variants:
+                if rv not in seen_assets:
+                    seen_assets.add(rv)
+                    discovered_assets.append(rv)
 
         print(f"[+] SugarCube story traversal prioritized {len(discovered_assets)} assets sequentially.")
         return discovered_assets, external_assets

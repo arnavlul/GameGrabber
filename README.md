@@ -7,12 +7,12 @@ Universal browser game downloader and offline player. Download, archive, and pre
 ## 🌟 Key Features
 
 - **Universal Engine Support:**
-  - **Twine / SugarCube:** Sequential story graph traversal (breadth-first from `startnode`), dynamic `importScripts` loading, structured action/portrait map parsing, variable/macro expansion, and dynamic media extraction.
+  - **Twine / SugarCube:** Sequential story graph traversal (breadth-first from `startnode`), dynamic `importScripts` loading, structured action/portrait map parsing, scoped JS/SugarCube loop, array & helper-function path expansion, `.replace()` variant discovery, and dynamic media extraction.
   - **Ren'Py Web:** Automated detection and archiving of WebAssembly binaries (`renpy.wasm`, `renpy.data`), engine scripts, `pwa_catalog.json` / `renpyweb_remote_files.txt` progressive catalogs, and `game.zip` packages (including compiled `.rpyc` fallback scanning).
   - **RPG Maker Web (MV / MZ):** Deep extraction of `data/*.json` manifests, audio, and tile assets.
   - **Construct 2 / 3:** Dynamic asset resolution from runtime data structures (`data.js`, `c2runtime.js`).
   - **Generic HTML5:** Recursive HTML/JS/JSON inspection, Canvas, WebGL, and custom script assets.
-- **Remote Size Estimation (`--size` / `--estimate`):** Inspects remote `Content-Length` headers across all discovered engine assets and prints total asset counts and download size estimates without creating folders or writing files to disk.
+- **Remote & Local Size Estimation (`--size` / `--estimate`):** Inspects remote `Content-Length` headers across all discovered engine assets without writing files to disk, or reports local storage breakdowns across downloaded game folders.
 - **Universal Portal & Iframe Resolver:** Seamlessly resolves games embedded in portals, iframes, and distributed CDNs.
 - **Instant Live Play (`--play-now` / `--stream-only`):** Start playing immediately! Launches a multithreaded local caching proxy that streams assets live from the web while quietly caching them to disk in the background.
 - **Resumable Downloads (RFC 7233):** Downloads use atomic `.part` files with HTTP Range requests (`bytes=start-end`), allowing interrupted downloads to resume exactly where they left off without restarting.
@@ -69,9 +69,11 @@ python scraper.py "https://game-portal.com/games/space-adventure" --play-now
 ```
 
 ### 3. Estimate Download Size & Conserve Bandwidth (`--size`, `--limit`, `--no-videos`)
-Check total asset count and download size before fetching any files:
+Check total asset count and download size before fetching any files, or inspect disk usage for downloaded folders:
 ```bash
 python scraper.py "https://game-portal.com/games/space-adventure" --size
+python scraper.py --size
+python scraper.py "Folder name" --size
 ```
 Stop downloading after 250 MB:
 ```bash
@@ -179,6 +181,7 @@ When downloading heavy games, local storage can fill up quickly. GameGrabber inc
 ```bash
 # View all tracked games in the catalog (versions, statuses, disk presence):
 python scraper.py --catalog
+python scraper.py --catalog --sort-size
 
 # Synchronize all current downloads & markdown tracking logs into the catalog:
 python scraper.py --sync-catalog
@@ -201,11 +204,11 @@ python scraper.py "Folder name" --update
 
 ```text
 usage: scraper.py [-h] [--register TARGET] [--archive TARGET] [--sync-catalog]
-                  [--catalog] [--audio-fix [DIR]] [--compact [DIR]] [--update]
-                  [--updateall [DIR]] [-y] [--diff] [--size] [-o DIR]
-                  [--play-now] [--stream-only] [--no-videos] [--headed]
-                  [--no-verify] [--wait SEC] [--threads N] [--serve]
-                  [--limit MB] [--proxy URL]
+                  [--catalog] [--sort-size] [--audio-fix [DIR]]
+                  [--compact [DIR]] [--update] [--updateall [DIR]] [-y]
+                  [--diff] [--size] [-o DIR] [--play-now] [--stream-only]
+                  [--no-videos] [--headed] [--no-verify] [--wait SEC]
+                  [--threads N] [--serve] [--limit MB] [--proxy URL]
                   [url] [dest]
 
 positional arguments:
@@ -221,6 +224,7 @@ options:
   --sync-catalog        Scans existing downloads and tracking log to synchronize 'game_catalog.json' and 'DOWNLOADED_GAMES.md'.
   --catalog, --list-catalog
                         Display all games tracked in the persistent catalog with version, status, and disk presence.
+  --sort-size           When viewing --catalog, sort games by disk size in descending order.
   --audio-fix, --fix-audio [DIR]
                         Detect and inject Auto-Audio Focus Manager into downloaded games.
                         Checks index.html; skips games that already have it. Scans DIR
@@ -239,7 +243,7 @@ options:
   --diff, --differential
                         Perform differential update check on existing assets (re-verifies
                         remote sizes/hashes and re-downloads modified files).
-  --size, --estimate    Estimate total download size and asset count without downloading files.
+  --size, --estimate    Report total download and disk size without downloading files (e.g. 'scraper.py <URL> --size', 'scraper.py <game> --size', or 'scraper.py --size' to scan all downloads sorted descending).
   -o, --folder, --out DIR
                         Custom output directory name (e.g. '.', 'my_game', 'special_downloads/here').
                         Overrides default 'downloads/<engine>/<name>' path.
